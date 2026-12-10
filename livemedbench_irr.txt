@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""
+livemedbench_irr.py
+===================
+
+Inter-rater reliability (IRR) for the LiveMedBench clinician review in
+"The Performance of OpenEvidence and Doximity Ask on LiveMedBench".
+
+Three clinicians and the GPT-4.1 judge each rated the same rubric items as
+"criterion met" (1) or "not met" (0). The unit of analysis is one rubric item
+(N = 251 items over 40 model responses). The script reproduces:
+
+  1. Rater summary        - items rated, number and percent met per rater.
+  2. Pairwise agreement   - percent agreement, Cohen's kappa with an
+                            asymptotic 95% CI, and Gwet's AC1, for the three
+                            clinician pairs and the three judge-vs-clinician
+                            pairs, plus the unweighted mean of each group.
+  3. Multi-rater agreement- percent unanimous, mean pairwise agreement
+                            (Fleiss' P-bar), Fleiss' kappa with a
+                            leave-one-item-out jackknife 95% CI, for the
+                            3 clinicians and for 3 clinicians + GPT-4.1.
+  4. Error-analysis counts- items where GPT-4.1 disagrees with all three
+                            clinicians, sides with the minority of a 2-1
+                            split, or sides with the majority of a 2-1 split.
+  5. Re-scoring by model  - each model's score when the clinicians, rather
+                            than GPT-4.1, decide which criteria were met.
+
+Only numpy and pandas are needed. If scikit-learn and/or statsmodels are
+installed, the script also cross-checks Cohen's and Fleiss' kappa against
+those libraries' implementations.
+
+Usage
+-----
+    python livemedbench_irr.py --input data/rubric_item_ratings.csv --outdir results
+
+    # Optional: compare every output with the values reported in the draft
+    python livemedbench_irr.py --input data/rubric_item_ratings.csv \
+        --outdir results --expected expected_draft_values.json
+
+Input format (one row per rubric item; extra columns are ignored)
+-----------------------------------------------------------------
+    case_id, model, rubric_item, criterion, axis, points,
+    judge_gpt, judge_1, judge_2, judge_3,             <- points each rater awarded
+    judge_gpt_met, judge_1_met, judge_2_met, judge_3_met   <- 1 = met, 0 = not met
+
+`points` is the rubric weight (negative for undesirable behaviours). A rater
+"meets" a criterion when they award its points, so for every rater
+`<rater>_met == (<rater> != 0)`. The script checks this and warns on any row
+where the two disagree; the *_met columns are what the statistics use.
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+# --------------------------------------------------------------------------
+# Configuration: rater labels used in the paper -> columns in the input file
+# --------------------------------------------------------------------------
+RATERS = {
+    "GPT-4.1 judge": "judge_gpt_met",
+    "Clinician 1": "judge_1_met",
+    "Clinician 2": "judge_2_met",
+    "Clinician 3": "judge_3_met",
+}
+RAW_SCORE_COLS = {
+    "judge_gpt_met": "judge_gpt",
+    "judge_1_met": "judge_1",
+    "judge_2_met": "judge_2",
+    "judge_3_met": "judge_3",
+}
+CLINICIANS = ["Clinician 1", "Clinician 2", "Clinician 3"]
+JUDGE = "GPT-4.1 judge"
+Z95 = 1.959964  # two-sided 95% normal quantile (the sheet used 1.96; same to 2 d.p.)
+
+
+# --------------------------------------------------------------------------
+# Loading and validation
+# --------------------------------------------------------------------------
+def load_ratings(path: Path) -> pd.DataFrame:
+    """Read the CSV export, keep rows with a case_id, coerce ratings to int."""
+    df = pd.read_csv(path, dtype=str)
+    df = df[df["case_id"].notna() & (df["case_id"].str.strip() != "")].copy()
+
+    required = ["case_id", "model", "points", *RATERS.values(), *RAW_SCORE_COLS.values()]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        sys.exit(f"Input is missing required columns: {missing}")
+
+    for col in ["points", *RATERS.values(), *RAW_SCORE_COLS.values()]:
+        df[col] = pd.to_numeric(df[col], errors="raise").astype(int)
+
+    for col in RATERS.values():
+        bad = ~df[col].isin([0, 1])
+        if bad.any():
+            sys.exit(f"Column {col} must be 0/1; found {sorted(df.loc[bad, col].unique())}")
+
+    # Consistency check: met flag should equal "awarded non-zero points".
+    for met_col, raw_col in RAW_SCORE_COLS.items():
+        mismatch = df[met_col] != (df[raw_col] != 0).astype(int)
+        if mismatch.any():
+            print(f"WARNING: {mismatch.sum()} row(s) where {met_col} disagrees with "
+                  f"{raw_col} != 0 (first rows: {list(df.index[mismatch][:5])})")
+    return df.reset_index(drop=True)
+
+
+# --------------------------------------------------------------------------
+# Statistics
+# --------------------------------------------------------------------------
+def landis_koch(k: float) -> str:
+    """Verbal label for kappa (Landis & Koch, 1977)."""
+    if k < 0:
+        return "Poor"
+    if k <= 0.20:
+        return "Slight"
+    if k <= 0.40:
+        return "Fair"
+    if k <= 0.60:
+        return "Moderate"
+    if k <= 0.80:
+        return "Substantial"
+    return "Almost perfect"
+
+
+def pairwise_stats(a: np.ndarray, b: np.ndarray) -> dict:
+    """Percent agreement, Cohen's kappa (asymptotic SE and 95% CI) and Gwet's AC1
+    for two raters giving binary ratings to the same n items."""
+    n = len(a)
+    po = np.mean(a == b)                       # observed agreement
+    pa, pb = a.mean(), b.mean()                # each rater's proportion "met"
+
+    # Cohen's kappa: chance agreement from each rater's own marginals.
+    pe = pa * pb + (1 - pa) * (1 - pb)
+    kappa = (po - pe) / (1 - pe)
+    # Cohen's (1960) approximate standard error: sqrt(po(1-po) / (n (1-pe)^2)).
+    se = np.sqrt(po * (1 - po) / (n * (1 - pe) ** 2))
+
+    # Gwet's AC1 for two categories: chance agreement 2q(1-q), where q is the
+    # mean of the two raters' proportions "met".
+    q = (pa + pb) / 2
+    pe_ac1 = 2 * q * (1 - q)
+    ac1 = (po - pe_ac1) / (1 - pe_ac1)
+
+    return {
+        "n_items": n,
+        "pct_agreement": po,
+        "chance_agreement_kappa": pe,
+        "cohen_kappa": kappa,
+        "se_kappa": se,
+        "ci_low": kappa - Z95 * se,
+        "ci_high": kappa + Z95 * se,
+        "gwet_ac1": ac1,
+        "kappa_interpretation": landis_koch(kappa),
+    }
+
+
+def fleiss_from_counts(k_met: np.ndarray, n_raters: int) -> tuple[float, float, float, float]:
+    """Fleiss' kappa for binary ratings.
+    k_met[i] = number of raters who marked item i as met.
+    Returns (kappa, P_bar, overall proportion met, P_e)."""
+    m = n_raters
+    # Per-item agreement: share of rater pairs that agree on item i.
+    p_i = (k_met * (k_met - 1) + (m - k_met) * (m - k_met - 1)) / (m * (m - 1))
+    p_bar = p_i.mean()
+    p_met = k_met.sum() / (len(k_met) * m)
+    p_e = p_met ** 2 + (1 - p_met) ** 2
+    return (p_bar - p_e) / (1 - p_e), p_bar, p_met, p_e
+
+
+def multirater_stats(ratings: np.ndarray) -> dict:
+    """ratings: n_items x n_raters array of 0/1.
+    Fleiss' kappa with a leave-one-item-out jackknife SE and 95% CI."""
+    n, m = ratings.shape
+    k_met = ratings.sum(axis=1)
+    kappa, p_bar, p_met, p_e = fleiss_from_counts(k_met, m)
+
+    # Jackknife: recompute kappa with each item left out in turn.
+    loo = np.array([fleiss_from_counts(np.delete(k_met, i), m)[0] for i in range(n)])
+    se_jk = np.sqrt((n - 1) / n * np.sum((loo - loo.mean()) ** 2))
+
+    unanimous = np.mean((k_met == 0) | (k_met == m))
+    return {
+        "n_raters": m,
+        "n_items": n,
+        "pct_unanimous": unanimous,
+        "mean_pairwise_agreement_Pbar": p_bar,
+        "overall_pct_met": p_met,
+        "chance_agreement_Pe": p_e,
+        "fleiss_kappa": kappa,
+        "kappa_interpretation": landis_koch(kappa),
+        "jackknife_se": se_jk,
+        "ci_low": kappa - Z95 * se_jk,
+        "ci_high": kappa + Z95 * se_jk,
+    }
+
+
+def error_patterns(df: pd.DataFrame) -> pd.DataFrame:
+    """Classify every item where the clinicians split or GPT-4.1 departs from
+    the clinician majority (the 'Error Analysis' tab of the rater sheet)."""
+    clin = df[[RATERS[c] for c in CLINICIANS]].to_numpy()
+    n_met = clin.sum(axis=1)
+    majority = (n_met >= 2).astype(int)
+    gpt = df[RATERS[JUDGE]].to_numpy()
+    unanimous = (n_met == 0) | (n_met == 3)
+
+    pattern = np.full(len(df), "", dtype=object)
+    pattern[unanimous & (gpt != majority)] = "1: Clinicians unanimous vs GPT"
+    pattern[~unanimous & (gpt != majority)] = "2: GPT sides with minority"
+    pattern[~unanimous & (gpt == majority)] = "3: Clinician split, GPT with majority"
+
+    out = df[["case_id", "model", "axis", "criterion", "points"]].copy()
+    out.insert(0, "sheet_row", df.index + 2)       # row number in the Google Sheet
+    out["gpt_met"] = gpt
+    out["clinicians_met"] = n_met
+    out["clinician_majority"] = majority
+    out["pattern"] = pattern
+    out["gpt_direction"] = np.where(gpt == majority, "",
+                                    np.where(gpt == 1, "GPT more lenient", "GPT stricter"))
+    return out[out["pattern"] != ""].sort_values(["pattern", "sheet_row"])
+
+
+def rescore_by_model(df: pd.DataFrame) -> pd.DataFrame:
+    """Score = points earned / maximum positive points, pooled over each model's
+    rated items (negative-point items subtract when met). Compares the GPT-4.1
+    judge with the clinician majority (>= 2 of 3 met) and each clinician."""
+    work = df.copy()
+    work["Clinician majority"] = (work[[RATERS[c] for c in CLINICIANS]].sum(axis=1) >= 2).astype(int)
+    cols = {JUDGE: RATERS[JUDGE], "Clinician majority": "Clinician majority",
+            **{c: RATERS[c] for c in CLINICIANS}}
+    rows = []
+    for model, g in work.groupby("model", sort=False):
+        max_pos = g.loc[g["points"] > 0, "points"].sum()
+        row = {"model": model, "n_items": len(g), "max_positive_points": max_pos}
+        for label, col in cols.items():
+            row[f"score_{label}"] = (g["points"] * g[col]).sum() / max_pos
+        rows.append(row)
+    res = pd.DataFrame(rows)
+    res["delta_majority_minus_gpt"] = res["score_Clinician majority"] - res[f"score_{JUDGE}"]
+    res["rank_gpt"] = res[f"score_{JUDGE}"].rank(ascending=False, method="min").astype(int)
+    res["rank_majority"] = res["score_Clinician majority"].rank(ascending=False, method="min").astype(int)
+    return res
+
+
+def to_markdown(df: pd.DataFrame) -> str:
+    """Minimal Markdown table writer (avoids an extra 'tabulate' dependency)."""
+    lines = ["| " + " | ".join(map(str, df.columns)) + " |",
+             "|" + "---|" * len(df.columns)]
+    lines += ["| " + " | ".join(map(str, row)) + " |" for row in df.itertuples(index=False)]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Optional cross-checks against established library implementations
+# --------------------------------------------------------------------------
+def cross_check(df: pd.DataFrame, pairwise: pd.DataFrame, multi: pd.DataFrame) -> None:
+    try:
+        from sklearn.metrics import cohen_kappa_score
+        diffs = [abs(cohen_kappa_score(df[RATERS[r["rater_a"]]], df[RATERS[r["rater_b"]]])
+                     - r["cohen_kappa"]) for _, r in pairwise.iterrows()]
+        print(f"Cross-check: scikit-learn Cohen's kappa, max |difference| = {max(diffs):.2e}")
+    except ImportError:
+        print("Cross-check skipped: scikit-learn not installed")
+    try:
+        from statsmodels.stats.inter_rater import aggregate_raters, fleiss_kappa
+        for _, r in multi.iterrows():
+            cols = [RATERS[c] for c in r["raters"].split(" + ")]
+            table, _ = aggregate_raters(df[cols].to_numpy())
+            d = abs(fleiss_kappa(table, method="fleiss") - r["fleiss_kappa"])
+            print(f"Cross-check: statsmodels Fleiss' kappa ({r['rater_set']}), |difference| = {d:.2e}")
+    except ImportError:
+        print("Cross-check skipped: statsmodels not installed")
+
+
+# --------------------------------------------------------------------------
+# Comparison with the values reported in the manuscript
+# --------------------------------------------------------------------------
+def compare_with_expected(results: dict, expected_path: Path) -> int:
+    """Round each computed value the way the draft reports it and compare.
+    Returns the number of mismatches."""
+    expected = json.loads(expected_path.read_text())
+    mismatches = 0
+    print(f"\nComparison with {expected_path.name}:")
+    for key, exp in expected["values"].items():
+        table, row, col = key.split("|")
+        got = results[table].set_index(results[table].columns[0]).loc[row, col]
+        if isinstance(exp, str) and exp.endswith("%"):
+            got_s = f"{100 * got:.1f}%"
+        elif isinstance(exp, int):
+            got_s = int(got)
+        else:
+            got_s = round(float(got), 2)
+        ok = got_s == exp
+        mismatches += not ok
+        print(f"  {'OK      ' if ok else 'MISMATCH'} {key}: draft {exp}, script {got_s}")
+    print(f"{mismatches} mismatch(es).")
+    return mismatches
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--input", required=True, type=Path, help="CSV export of the rater sheet")
+    ap.add_argument("--outdir", default=Path("results"), type=Path, help="folder for output tables")
+    ap.add_argument("--expected", type=Path, help="optional JSON of draft values to compare against")
+    args = ap.parse_args()
+
+    df = load_ratings(args.input)
+    args.outdir.mkdir(parents=True, exist_ok=True)
+    print(f"Loaded {len(df)} rubric items from {df['case_id'].nunique()} cases "
+          f"and {df.groupby(['case_id', 'model']).ngroups} model responses.\n")
+
+    # 1. Rater summary
+    summary = pd.DataFrame([{
+        "rater": r, "column": c, "items_rated": int(df[c].count()),
+        "n_met": int(df[c].sum()), "pct_met": df[c].mean()} for r, c in RATERS.items()])
+
+    # 2. Pairwise agreement
+    pairs = [("Clinician vs clinician", a, b) for a, b in itertools.combinations(CLINICIANS, 2)]
+    pairs += [("LLM judge vs clinician", JUDGE, c) for c in CLINICIANS]
+    pairwise = pd.DataFrame([{
+        "comparison": f"{a} vs {b}", "group": g, "rater_a": a, "rater_b": b,
+        **pairwise_stats(df[RATERS[a]].to_numpy(), df[RATERS[b]].to_numpy())}
+        for g, a, b in pairs])
+    group_means = (pairwise.groupby("group", sort=False)[["pct_agreement", "cohen_kappa", "gwet_ac1"]]
+                   .mean().reset_index())
+    group_means.insert(0, "comparison", ["Mean, " + (g if g.startswith("LLM") else g[0].lower() + g[1:])
+                                          for g in group_means["group"]])
+
+    # 3. Multi-rater agreement
+    sets = {"3 clinicians": CLINICIANS, "3 clinicians + GPT-4.1 judge": [*CLINICIANS, JUDGE]}
+    multi = pd.DataFrame([{
+        "rater_set": name, "raters": " + ".join(rs),
+        **multirater_stats(df[[RATERS[r] for r in rs]].to_numpy())} for name, rs in sets.items()])
+
+    # 4. Error-analysis counts and 5. re-scoring
+    flagged = error_patterns(df)
+    pattern_counts = flagged["pattern"].value_counts().sort_index().rename_axis("pattern").reset_index(name="n_items")
+    rescore = rescore_by_model(df)
+
+    # Write outputs
+    summary.to_csv(args.outdir / "1_rater_summary.csv", index=False)
+    pairwise.to_csv(args.outdir / "2_pairwise_agreement.csv", index=False)
+    group_means.to_csv(args.outdir / "2b_pairwise_group_means.csv", index=False)
+    multi.to_csv(args.outdir / "3_multirater_fleiss.csv", index=False)
+    flagged.to_csv(args.outdir / "4_error_analysis_items.csv", index=False)
+    pattern_counts.to_csv(args.outdir / "4b_error_pattern_counts.csv", index=False)
+    rescore.to_csv(args.outdir / "5_rescoring_by_model.csv", index=False)
+
+    # Manuscript-style tables
+    pct = lambda x: f"{100 * x:.1f}%"
+    t2 = pd.DataFrame({
+        "Comparison": pairwise["comparison"],
+        "Agreement, %": pairwise["pct_agreement"].map(pct),
+        "Cohen's κ (95% CI)": [f"{k:.2f} ({lo:.2f}–{hi:.2f})" for k, lo, hi in
+                               zip(pairwise["cohen_kappa"], pairwise["ci_low"], pairwise["ci_high"])],
+        "Gwet's AC1": pairwise["gwet_ac1"].map("{:.2f}".format)})
+    t2_means = pd.DataFrame({
+        "Comparison": group_means["comparison"],
+        "Agreement, %": group_means["pct_agreement"].map(pct),
+        "Cohen's κ (95% CI)": group_means["cohen_kappa"].map("{:.2f}".format),
+        "Gwet's AC1": group_means["gwet_ac1"].map("{:.2f}".format)})
+    t2 = pd.concat([t2, t2_means], ignore_index=True)
+    t3 = pd.DataFrame({
+        "Rater set": multi["rater_set"],
+        "Unanimous, %": multi["pct_unanimous"].map(pct),
+        "Pairwise agreement, %": multi["mean_pairwise_agreement_Pbar"].map(pct),
+        "Fleiss' κ (95% CI)": [f"{k:.2f} ({lo:.2f}–{hi:.2f})" for k, lo, hi in
+                               zip(multi["fleiss_kappa"], multi["ci_low"], multi["ci_high"])]})
+    with open(args.outdir / "manuscript_tables.md", "w") as fh:
+        fh.write(f"Table 2. Pairwise interrater agreement on rubric items (N = {len(df)})\n\n")
+        fh.write(to_markdown(t2) + "\n\n")
+        fh.write("Note. 95% CIs for κ use Cohen's asymptotic standard error (κ ± 1.96 × SE). "
+                 "Means are unweighted averages of the three pairwise comparisons.\n\n")
+        fh.write(f"Table 3. Multi-rater agreement on rubric items (N = {len(df)})\n\n")
+        fh.write(to_markdown(t3) + "\n\n")
+        fh.write("Note. Unanimous = items on which all raters gave the same rating. Pairwise agreement = "
+                 "Fleiss' P̄. 95% CIs for κ use the leave-one-item-out jackknife SE (κ ± 1.96 × SE).\n\n")
+        fh.write("Error-analysis pattern counts\n\n" + to_markdown(pattern_counts) + "\n")
+
+    print(t2.to_string(index=False), "\n")
+    print(t3.to_string(index=False), "\n")
+    print(pattern_counts.to_string(index=False), "\n")
+    print(rescore.round(3).to_string(index=False), "\n")
+    cross_check(df, pairwise, multi)
+
+    if args.expected:
+        results = {
+            "rater_summary": summary, "pairwise": pairwise, "pairwise_means": group_means,
+            "multirater": multi, "patterns": pattern_counts,
+        }
+        return 1 if compare_with_expected(results, args.expected) else 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
